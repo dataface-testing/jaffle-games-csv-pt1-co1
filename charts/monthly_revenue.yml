@@ -1,0 +1,109 @@
+title: Jaffle Games Revenue
+source: game_data
+notes: Monthly net revenue from the transaction extract, by title and by transaction type.
+
+text: |
+  Net revenue is gross transaction value less storefront fees, with refunds and
+  chargebacks reversed. Transaction timestamps are interpreted as New York wall
+  time and converted to UTC before monthly grouping. August is a partial month.
+
+queries:
+  transaction_facts:
+    sql: |
+      SELECT
+        CAST(
+          date_trunc(
+            'month',
+            timezone(
+              'UTC',
+              timezone('America/New_York', CAST(t.transaction_at AS TIMESTAMP))
+            )
+          ) AS DATE
+        ) AS month,
+        ti.title_name,
+        t.transaction_type,
+        CASE
+          WHEN t.transaction_type IN ('refund', 'chargeback') THEN -1
+          ELSE 1
+        END * (t.gross_amount_usd - t.platform_fee_usd) AS net_revenue_usd
+      FROM transactions AS t
+      JOIN titles AS ti USING (title_id)
+
+  monthly_net_revenue_by_title:
+    formats:
+      net_revenue_usd: currency_full
+    sql: |
+      WITH bounds AS (
+        SELECT MIN(month) AS first_month, MAX(month) AS last_month
+        FROM {{ queries.transaction_facts }}
+      ),
+      months AS (
+        SELECT CAST(g.month_start AS DATE) AS month
+        FROM bounds
+        CROSS JOIN LATERAL generate_series(
+          CAST(first_month AS TIMESTAMP),
+          CAST(last_month AS TIMESTAMP),
+          INTERVAL '1 month'
+        ) AS g(month_start)
+      ),
+      title_months AS (
+        SELECT months.month, titles.title_name
+        FROM months
+        CROSS JOIN titles
+      ),
+      revenue AS (
+        SELECT month, title_name, SUM(net_revenue_usd) AS net_revenue_usd
+        FROM {{ queries.transaction_facts }}
+        GROUP BY month, title_name
+      )
+      SELECT
+        title_months.month,
+        title_months.title_name,
+        COALESCE(revenue.net_revenue_usd, 0) AS net_revenue_usd
+      FROM title_months
+      LEFT JOIN revenue USING (month, title_name)
+      ORDER BY month, title_name
+
+  monthly_net_revenue_by_type:
+    formats:
+      net_revenue_usd: currency_full
+    sql: |
+      SELECT
+        month,
+        CASE transaction_type
+          WHEN 'premium_purchase' THEN 'Premium sales'
+          WHEN 'iap' THEN 'In-app purchases'
+          WHEN 'season_pass' THEN 'Season passes'
+          WHEN 'dlc' THEN 'DLC'
+          ELSE 'Refunds and chargebacks'
+        END AS revenue_type,
+        SUM(net_revenue_usd) AS net_revenue_usd
+      FROM {{ queries.transaction_facts }}
+      GROUP BY month, revenue_type
+      ORDER BY month, revenue_type
+
+charts:
+  revenue_by_title:
+    title: Monthly Net Revenue by Title
+    subtitle: After storefront fees and refunds; USD
+    query: monthly_net_revenue_by_title
+    type: line
+    x: month
+    color: title_name
+    y: net_revenue_usd
+
+  revenue_by_type:
+    title: Monthly Net Revenue by Transaction Type
+    subtitle: Refunds and chargebacks are shown as negative revenue; USD
+    query: monthly_net_revenue_by_type
+    type: area
+    x: month
+    color: revenue_type
+    y: net_revenue_usd
+    style:
+      key:
+        type: legend
+
+rows:
+  - revenue_by_title
+  - revenue_by_type
